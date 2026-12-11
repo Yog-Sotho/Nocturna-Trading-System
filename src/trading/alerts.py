@@ -267,7 +267,10 @@ class AlertDispatcher:
         self._retry_delays = retry_delays
         self._lock = threading.Lock()
         self._sent: dict[str, datetime] = {}
-        self._inflight: set[str] = set()
+        #: Key -> when the in-flight alert was raised; expires like _sent, so
+        #: a delivery still queued or blocked after the window cannot
+        #: suppress a repeat raised after the window.
+        self._inflight: dict[str, datetime] = {}
         self._background = _Background("alerts")
 
     @property
@@ -298,26 +301,31 @@ class AlertDispatcher:
         if alert.key:
             with self._lock:
                 self._sent = {k: at for k, at in self._sent.items() if notified_at - at < self._window}
+                self._inflight = {k: at for k, at in self._inflight.items() if notified_at - at < self._window}
                 if alert.key in self._sent or alert.key in self._inflight:
                     return
-                self._inflight.add(alert.key)
+                self._inflight[alert.key] = notified_at
         if not self._background.submit(lambda: self._deliver_and_record(alert, notified_at)):
             logger.error("Too many alerts waiting; dropped: %s", alert.title)
             if alert.key:
                 with self._lock:
-                    self._inflight.discard(alert.key)
+                    if self._inflight.get(alert.key) == notified_at:
+                        del self._inflight[alert.key]
 
     def _deliver_and_record(self, alert: Alert, notified_at: datetime) -> None:
         delivered = self._deliver(alert)
         if alert.key:
             with self._lock:
-                self._inflight.discard(alert.key)
+                # Only clear our own in-flight marker: a repeat raised after
+                # the window may already have replaced it.
+                if self._inflight.get(alert.key) == notified_at:
+                    del self._inflight[alert.key]
                 # Dedup is recorded only on actual delivery: a failed send
                 # does not silence the next attempt. The window runs from
                 # when the alert was raised, not from when the background
                 # thread finished delivering it: a slow delivery must not
                 # extend the window and suppress a later repeat.
-                if delivered:
+                if delivered and notified_at > self._sent.get(alert.key, notified_at - self._window):
                     self._sent[alert.key] = notified_at
 
     def _send_to_sink(self, sink: Sink, alert: Alert) -> bool:

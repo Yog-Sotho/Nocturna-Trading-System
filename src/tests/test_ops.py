@@ -160,6 +160,31 @@ class TestDispatcher:
         assert dispatcher.flush(5)
         assert received == ["Broker error", "Broker error"]
 
+    def test_a_repeat_after_the_window_is_not_suppressed_by_a_blocked_delivery(self):
+        # Regression (second CI failure, same test): the in-flight marker
+        # never expired, so when the background thread had not delivered
+        # yet by the time the clock passed the window, the repeat was
+        # suppressed as a duplicate of a delivery still in flight.
+        clock = SimulatedClock(T0)
+        started, release, received = threading.Event(), threading.Event(), []
+
+        class Blocking:
+            name = "blocking"
+
+            def send(self, alert):
+                started.set()
+                assert release.wait(5)
+                received.append(alert.title)
+
+        dispatcher = _dispatcher(Blocking(), clock=clock)
+        dispatcher.notify(Alert("Broker error", key="broker_error:timeout"))
+        assert started.wait(5)
+        clock.advance_to(T0 + timedelta(minutes=16))  # window expires, still blocked
+        dispatcher.notify(Alert("Broker error", key="broker_error:timeout"))
+        release.set()
+        assert dispatcher.flush(5)
+        assert received == ["Broker error", "Broker error"]
+
     def test_retries_what_is_worth_retrying(self):
         posts = Posts(_http_error(503), urllib.error.URLError("down"))
         dispatcher = _dispatcher(TelegramSink("t", "1", post=posts))
