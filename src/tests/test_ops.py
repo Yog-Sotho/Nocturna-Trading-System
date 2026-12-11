@@ -135,6 +135,31 @@ class TestDispatcher:
         dispatcher.notify(Alert("Broker error", key="broker_error:timeout"))
         assert _sent(dispatcher, sink) == ["Broker error", "Trading resumed", "Trading resumed", "Broker error"]
 
+    def test_a_slow_delivery_does_not_extend_the_dedup_window(self):
+        # Regression: dedup recorded at delivery-completion time made the
+        # window run from whenever the background thread got scheduled, so
+        # a repeat after the window could still be suppressed (CI failure).
+        clock = SimulatedClock(T0)
+        started, release, received = threading.Event(), threading.Event(), []
+
+        class Blocking:
+            name = "blocking"
+
+            def send(self, alert):
+                started.set()
+                assert release.wait(5)
+                received.append(alert.title)
+
+        dispatcher = _dispatcher(Blocking(), clock=clock)
+        dispatcher.notify(Alert("Broker error", key="broker_error:timeout"))
+        assert started.wait(5)
+        clock.advance_to(T0 + timedelta(minutes=16))  # window expires mid-delivery
+        release.set()
+        assert dispatcher.flush(5)
+        dispatcher.notify(Alert("Broker error", key="broker_error:timeout"))
+        assert dispatcher.flush(5)
+        assert received == ["Broker error", "Broker error"]
+
     def test_retries_what_is_worth_retrying(self):
         posts = Posts(_http_error(503), urllib.error.URLError("down"))
         dispatcher = _dispatcher(TelegramSink("t", "1", post=posts))
