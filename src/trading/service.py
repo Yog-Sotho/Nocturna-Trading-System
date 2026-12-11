@@ -39,7 +39,13 @@ from .engine import Allocation, Engine, EngineListener, EngineSnapshot
 from .feed import PollingFeed
 from .ledger import Ledger
 from .operator import OperatorOrder, place
-from .reconcile import ReconciliationReport, reconcile
+from .reconcile import (
+    ReconciliationReport,
+    _describe,
+    reconcile,
+    reconcile_orders,
+    reconcile_positions,
+)
 from .risk import RiskDecision, RiskGate, RiskLimits
 from .sizing import SizingPolicy
 
@@ -59,6 +65,13 @@ class ServiceStatus:
     last_error: str
     snapshot: EngineSnapshot | None
     last_reconciliation: ReconciliationReport | None
+    stream: dict[str, Any] | None = None
+
+
+#: Alert when no successful reconciliation has happened for this long
+RECONCILIATION_STALE_AFTER = timedelta(minutes=15)
+#: How often the stream watchdog runs
+STREAM_WATCHDOG_INTERVAL = timedelta(seconds=30)
 
 
 class EngineService:
@@ -115,6 +128,12 @@ class EngineService:
         self._last_error = ""
         self._snapshot: EngineSnapshot | None = None
         self._last_reconciliation: ReconciliationReport | None = None
+        self._last_positions_at: datetime | None = None
+        self._force_reconcile = False
+        self._reconcile_stale_alerted = False
+        self._stream_reconnects_seen: int | None = None
+        self._last_stream_check: datetime | None = None
+        self._stream_down_alerted = False
 
     # -- lifecycle (any thread) ---------------------------------------------
 
@@ -146,8 +165,12 @@ class EngineService:
 
     def status(self) -> ServiceStatus:
         with self._lock:
+            stream = None
+            if self._stream is not None:
+                status_of = getattr(self._stream, "stream_status", None)
+                stream = status_of() if status_of is not None else None
             return ServiceStatus(self._state, self._started_at, self._last_poll, self._next_poll,
-                                 self._last_error, self._snapshot, self._last_reconciliation)
+                                 self._last_error, self._snapshot, self._last_reconciliation, stream)
 
     # -- commands (any thread) ----------------------------------------------
 
@@ -217,6 +240,7 @@ class EngineService:
         self._broker.set_listener(self._enqueue_update)
         if self._stream is not None:
             self._stream.start()
+            self._stream_reconnects_seen = getattr(self._stream, "reconnect_count", None)
         self._last_reconciliation = reconcile(self.engine, self._broker)
 
         instruments = list(self.engine.instruments.values())
@@ -316,19 +340,100 @@ class EngineService:
     def _maybe_reconcile(self) -> None:
         engine = self.engine
         assert engine is not None
-        if engine.open_orders():
-            return
-        if self._last_update is not None and self.clock.now() - self._last_update < self._quiet_period:
-            return
+        self._watch_stream()
+        self._check_reconciliation_stale()
+        now = self.clock.now()
         last = self._last_reconciliation
         activity = [t for t in (self._last_poll, self._last_update) if t is not None]
-        if last is not None and not any(t > last.timestamp for t in activity):
+        force = self._force_reconcile
+        self._force_reconcile = False
+        # Positions/cash always run when something happened (or on a forced
+        # reconcile after a stream reconnect), even with open orders (C2).
+        if not force and last is not None and not any(t > last.timestamp for t in activity):
             return  # nothing has happened since the last one
+        equity_before = engine.equity()
         try:
-            self._last_reconciliation = reconcile(engine, self._broker)
+            discrepancies, unpriced, drift = reconcile_positions(engine, self._broker)
+            self._last_positions_at = now
         except Exception as e:
-            logger.exception("Reconciliation failed")
+            logger.exception("Position reconciliation failed")
             self._last_error = f"reconciliation: {e}"
+            return
+        # Order adoption only when no order update is waiting: the queue has
+        # been drained and the stream has been quiet for a while, so a fill
+        # cannot be counted twice.
+        adopted: list[str] = []
+        closed: list[str] = []
+        unknown: list[str] = []
+        queue_empty = self._queue.empty()
+        quiet = self._last_update is None or now - self._last_update >= self._quiet_period
+        if force or (queue_empty and quiet):
+            try:
+                adopted, closed, unknown = reconcile_orders(engine, self._broker)
+            except Exception as e:
+                logger.exception("Order reconciliation failed")
+                self._last_error = f"reconciliation: {e}"
+                unknown = [o.client_order_id for o in engine.open_orders()]
+        else:
+            unknown = []
+        gain = engine.equity() - equity_before
+        if gain > 0:
+            engine.risk.adjust_for_flow(gain)
+            engine.emit_risk_state()
+        report = ReconciliationReport(now, tuple(discrepancies), tuple(adopted), tuple(closed),
+                                      unknown_orders=tuple(unknown), unpriced=unpriced, drift_usd=drift,
+                                      unexplained_drift_count=len(discrepancies))
+        self._last_reconciliation = report
+        self._reconcile_stale_alerted = False
+        if not report.in_sync or report.unknown_orders:
+            engine._emit("reconciled", detail=_describe(report))
+
+    def _watch_stream(self) -> None:
+        """Watchdog (every 30s): a stream reconnect forces a reconciliation."""
+        stream = self._stream
+        if stream is None:
+            return
+        now = self.clock.now()
+        reconnects = getattr(stream, "reconnect_count", None)
+        if reconnects is not None:
+            if self._stream_reconnects_seen is None:
+                self._stream_reconnects_seen = reconnects
+            elif reconnects != self._stream_reconnects_seen:
+                logger.warning("Trade-update stream reconnected (%d); forcing reconciliation",
+                               reconnects)
+                self._stream_reconnects_seen = reconnects
+                self._force_reconcile = True
+        if self._last_stream_check is not None and now - self._last_stream_check < STREAM_WATCHDOG_INTERVAL:
+            return
+        self._last_stream_check = now
+        # A dead stream thread cannot heal itself: restart it and alert.
+        is_alive = getattr(stream, "is_alive", None)
+        if is_alive is not None and not is_alive():
+            if not self._stream_down_alerted:
+                self._stream_down_alerted = True
+                logger.error("Trade-update stream thread is dead; restarting it")
+                assert self.engine is not None
+                self.engine._emit("broker_error",
+                                  detail="trade-update stream thread died; restarting it")
+            try:
+                stream.stop()
+                stream.start()
+            except Exception:
+                logger.exception("Restarting the trade-update stream failed")
+        elif is_alive is not None:
+            self._stream_down_alerted = False
+
+    def _check_reconciliation_stale(self) -> None:
+        """No successful reconciliation in 15 minutes: alert once."""
+        assert self.engine is not None
+        now = self.clock.now()
+        last = self._last_reconciliation
+        if (last is not None and now - last.timestamp > RECONCILIATION_STALE_AFTER
+                and not self._reconcile_stale_alerted):
+            self._reconcile_stale_alerted = True
+            self.engine._emit("reconciliation_stale",
+                              detail=f"no successful reconciliation for "
+                                     f"{int((now - last.timestamp).total_seconds() // 60)} minutes")
 
     def _publish(self) -> None:
         assert self.engine is not None

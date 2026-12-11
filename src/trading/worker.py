@@ -91,6 +91,14 @@ class EngineWorker:
         Raises:
             AnotherWorkerRunningError: If another worker's heartbeat is fresh and it is not stopped.
         """
+        claim = getattr(self.channel, "claim_status", None)
+        if claim is not None:
+            if claim(self.instance, STALE_AFTER):
+                return  # this worker now owns the status row
+            document, at, _ = self.channel.status_with_instance()
+            age = int((datetime.now(UTC) - at).total_seconds()) if at is not None else 0
+            raise AnotherWorkerRunningError(
+                f"another engine worker published a heartbeat {age} seconds ago; stop it first")
         document, at, instance = self.channel.status_with_instance()
         if document is None or at is None or instance == self.instance:
             return  # nothing published yet, or this very worker before a container restart

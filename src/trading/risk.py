@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -63,18 +63,32 @@ class RiskLimits:
     # Losses
     #: Drawdown from the equity high-water mark that trips the kill switch
     max_drawdown: Decimal = Decimal("0.10")
+    #: Cumulative drawdown from the original high-water mark that trips the
+    #: cumulative cap (the high-water mark is never reset on resume, so this
+    #: bounds the total loss across kills, not just one episode)
+    max_cumulative_drawdown: Decimal = Decimal("0.15")
+    #: At most this many drawdown kills in any 90-day window
+    max_kills_per_90_days: int = 2
+    #: Lockout after the second kill in 90 days; a manual resume is required
+    #: and is refused until the lockout has expired
+    kill_lockout: timedelta = timedelta(days=7)
     flatten_on_kill: bool = True
     #: Loss since the start of the New York day that starts a cool-down until the next day
     daily_loss_limit: Decimal = Decimal("0.03")
 
     def __post_init__(self) -> None:
         fractions = [self.max_position_weight, self.max_gross_exposure, self.max_order_weight,
-                     self.limit_collar, self.max_drawdown, self.daily_loss_limit,
+                     self.limit_collar, self.max_drawdown, self.max_cumulative_drawdown,
+                     self.daily_loss_limit,
                      *self.max_asset_class_weight.values(), *self.max_price_jump.values()]
         if any(f <= 0 for f in fractions):
             raise ValueError("risk limits must be positive")
-        if self.max_drawdown >= 1 or self.daily_loss_limit >= 1:
+        if self.max_drawdown >= 1 or self.max_cumulative_drawdown >= 1 or self.daily_loss_limit >= 1:
             raise ValueError("loss limits must be below 100%")
+        if self.max_cumulative_drawdown < self.max_drawdown:
+            raise ValueError("the cumulative drawdown cap must be at least the per-episode kill limit")
+        if self.max_kills_per_90_days < 1:
+            raise ValueError("max_kills_per_90_days must be at least 1")
         if self.max_order_notional is not None and self.max_order_notional <= 0:
             raise ValueError("max_order_notional must be positive")
         if self.max_orders_per_day < 1 or self.max_daily_turnover <= 0:
@@ -105,16 +119,36 @@ class OrderContext:
 @dataclass
 class RiskState:
     high_water_mark: Decimal | None = None
+    #: High-water mark at the start of the current kill window: the reference
+    #: for the cumulative drawdown cap. Never reset on resume; it only moves
+    #: up with new equity highs (and with deposits/withdrawals, like the HWM).
+    original_hwm: Decimal | None = None
     last_equity: Decimal | None = None
     day_start_equity: Decimal | None = None
     halted: bool = False
     halt_reason: str = ""
-    halt_kind: str = ""  # manual, drawdown
+    halt_kind: str = ""  # manual, drawdown, cumulative_drawdown
     halted_at: datetime | None = None
+    #: Manual resume is refused before this time (set after the second kill in 90 days)
+    lockout_until: datetime | None = None
+    #: Timestamps of drawdown kills (any kind), for the per-90-day kill limit
+    kill_dates: tuple[datetime, ...] = ()
+    #: Drawdown at the last resume: an episode kill needs a further
+    #: ``max_drawdown`` from that level, so a resumed account at 10% down does
+    #: not re-trip on the next mark. It tracks down as equity recovers.
+    resume_drawdown: Decimal = ZERO
+    #: Equity at the last resume: the cumulative cap only trips below this
+    #: level, so a resumed account sitting exactly at the cap does not re-trip
+    #: on the next mark either.
+    cumulative_floor_equity: Decimal | None = None
     cooling_down: bool = False
     day: date | None = None
     orders_today: int = 0
     turnover_today: Decimal = ZERO
+
+    @property
+    def kill_count(self) -> int:
+        return len(self.kill_dates)
 
 
 class RiskGate:
@@ -145,29 +179,66 @@ class RiskGate:
             return ZERO
         return max(ZERO, 1 - equity / hwm)
 
+    @property
+    def cumulative_drawdown(self) -> Decimal:
+        """Drawdown from the original high-water mark, 0 when at a new high."""
+        hwm, equity = self.state.original_hwm, self.state.last_equity
+        if hwm is None or equity is None or hwm <= 0:
+            return ZERO
+        return max(ZERO, 1 - equity / hwm)
+
+    @property
+    def lockout_until(self) -> datetime | None:
+        return self.state.lockout_until
+
+    def _kills_in_window(self, now: datetime, days: int = 90) -> tuple[datetime, ...]:
+        cutoff = now - timedelta(days=days)
+        return tuple(d for d in self.state.kill_dates if d > cutoff)
+
     def halt(self, reason: str, kind: str = "manual", now: datetime | None = None) -> None:
+        already = self.state.halted and self.state.halt_kind == kind and self.state.halted_at == now
         self.state.halted = True
         self.state.halt_reason = reason
         self.state.halt_kind = kind
         self.state.halted_at = now
+        # The engine halts the gate twice for one kill (once in on_equity, once
+        # in Engine.halt): count the kill only once.
+        if kind in ("drawdown", "cumulative_drawdown") and now is not None and not already:
+            self.state.kill_dates = (*self._kills_in_window(now), now)
+            if len(self.state.kill_dates) >= self.limits.max_kills_per_90_days:
+                self.state.lockout_until = now + self.limits.kill_lockout
 
-    def resume(self, equity: Decimal | None = None) -> None:
+    def resume(self, equity: Decimal | None = None, now: datetime | None = None) -> None:
         """
-        Lift a halt. After a drawdown kill the high-water mark restarts at the
-        current equity; otherwise the switch would trip again at once.
+        Lift a halt. The high-water mark is never reset: after a drawdown kill
+        the drawdown stays visible, so a resumed account cannot lose another
+        10% from the lower level without tripping the cumulative cap. The
+        episode kill is re-armed at the resumed level instead.
+
+        Raises:
+            RuntimeError: While the post-kill lockout is still running.
         """
-        if self.state.halt_kind == "drawdown" and equity is not None:
-            self.state.high_water_mark = equity
+        lockout = self.state.lockout_until
+        at = now or datetime.now(UTC)
+        if lockout is not None and at < lockout:
+            raise RuntimeError(f"trading is locked out until {lockout.isoformat()}: "
+                               "a manual resume is required after the lockout expires")
+        if equity is not None:
             self.state.last_equity = equity
+        self.state.resume_drawdown = self.drawdown
+        self.state.cumulative_floor_equity = self.state.last_equity
         self.state.halted = False
         self.state.halt_reason = ""
         self.state.halt_kind = ""
         self.state.halted_at = None
+        self.state.lockout_until = None
 
     def adjust_for_flow(self, amount: Decimal) -> None:
         """Deposits and withdrawals move equity without being gains or losses."""
         if self.state.high_water_mark is not None:
             self.state.high_water_mark += amount
+        if self.state.original_hwm is not None:
+            self.state.original_hwm += amount
         if self.state.last_equity is not None:
             self.state.last_equity += amount
         if self.state.day_start_equity is not None:
@@ -200,13 +271,33 @@ class RiskGate:
             state.day_start_equity = equity
         if state.high_water_mark is None or equity > state.high_water_mark:
             state.high_water_mark = equity
+        # The cumulative reference ratchets with new highs only while no kill
+        # is in the current 90-day window; once a kill has happened it is
+        # frozen, so the cap measures the total loss from that high.
+        if state.original_hwm is None:
+            state.original_hwm = equity
+        elif not self._kills_in_window(now):
+            state.original_hwm = max(state.original_hwm, equity)
+        # Recovering below the kill threshold re-arms the episode kill at the
+        # normal 10% from the high.
+        if self.drawdown < self.limits.max_drawdown:
+            state.resume_drawdown = min(state.resume_drawdown, self.drawdown)
         start = state.day_start_equity
         if start > 0 and equity <= start * (1 - self.limits.daily_loss_limit):
             state.cooling_down = True
-        if not state.halted and self.drawdown >= self.limits.max_drawdown:
-            self.halt(f"drawdown {self.drawdown:.2%} reached the {self.limits.max_drawdown:.0%} limit",
-                      kind="drawdown", now=now)
-            return "kill"
+        if not state.halted:
+            floor = state.cumulative_floor_equity
+            if (self.cumulative_drawdown >= self.limits.max_cumulative_drawdown
+                    and (floor is None or equity < floor)):
+                self.halt(f"cumulative drawdown {self.cumulative_drawdown:.2%} reached the "
+                          f"{self.limits.max_cumulative_drawdown:.0%} cap",
+                          kind="cumulative_drawdown", now=now)
+                return "kill"
+            if (self.drawdown >= self.limits.max_drawdown
+                    and self.drawdown - state.resume_drawdown >= self.limits.max_drawdown):
+                self.halt(f"drawdown {self.drawdown:.2%} reached the {self.limits.max_drawdown:.0%} limit",
+                          kind="drawdown", now=now)
+                return "kill"
         return "cooldown" if state.cooling_down else None
 
     # -- every order ----------------------------------------------------------
@@ -296,10 +387,16 @@ class RiskGate:
         s = self.state
         return {
             "high_water_mark": str(s.high_water_mark) if s.high_water_mark is not None else None,
+            "original_hwm": str(s.original_hwm) if s.original_hwm is not None else None,
             "last_equity": str(s.last_equity) if s.last_equity is not None else None,
             "day_start_equity": str(s.day_start_equity) if s.day_start_equity is not None else None,
             "halted": s.halted, "halt_reason": s.halt_reason, "halt_kind": s.halt_kind,
             "halted_at": s.halted_at.isoformat() if s.halted_at else None,
+            "lockout_until": s.lockout_until.isoformat() if s.lockout_until else None,
+            "kill_dates": [d.isoformat() for d in s.kill_dates],
+            "resume_drawdown": str(s.resume_drawdown),
+            "cumulative_floor_equity": (str(s.cumulative_floor_equity)
+                                        if s.cumulative_floor_equity is not None else None),
             "cooling_down": s.cooling_down,
             "day": s.day.isoformat() if s.day else None,
             "orders_today": s.orders_today, "turnover_today": str(s.turnover_today),
@@ -311,12 +408,17 @@ class RiskGate:
 
         self.state = RiskState(
             high_water_mark=dec("high_water_mark"),
+            original_hwm=dec("original_hwm"),
             last_equity=dec("last_equity"),
             day_start_equity=dec("day_start_equity"),
             halted=bool(data.get("halted")),
             halt_reason=data.get("halt_reason") or "",
             halt_kind=data.get("halt_kind") or "",
             halted_at=datetime.fromisoformat(data["halted_at"]) if data.get("halted_at") else None,
+            lockout_until=datetime.fromisoformat(data["lockout_until"]) if data.get("lockout_until") else None,
+            kill_dates=tuple(datetime.fromisoformat(d) for d in data.get("kill_dates") or ()),
+            resume_drawdown=dec("resume_drawdown") or ZERO,
+            cumulative_floor_equity=dec("cumulative_floor_equity"),
             cooling_down=bool(data.get("cooling_down")),
             day=date.fromisoformat(data["day"]) if data.get("day") else None,
             orders_today=int(data.get("orders_today") or 0),

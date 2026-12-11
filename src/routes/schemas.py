@@ -171,6 +171,7 @@ class AuditPage(Strict):
 class Risk(Strict):
     halt_kind: str | None = Field(description="drawdown, operator or another halt's kind")
     drawdown: DecimalStr = Field(description="From the high-water mark, as a fraction")
+    cumulative_drawdown: DecimalStr = Field(description="From the original high-water mark, as a fraction")
     high_water_mark: DecimalStr | None
     cooling_down: bool = Field(description="True after the daily loss limit, until the next trading day")
     orders_today: int
@@ -178,6 +179,8 @@ class Risk(Strict):
     predicted_volatility: float | None
     volatility_scale: DecimalStr | None
     drawdown_scale: DecimalStr | None
+    kill_count: int = Field(description="Drawdown kills in the last 90 days")
+    lockout_until: Timestamp | None = Field(description="Manual resume is refused before this time")
 
 
 class Discrepancy(Strict):
@@ -190,6 +193,16 @@ class Reconciliation(Strict):
     at: Timestamp
     in_sync: bool
     discrepancies: list[Discrepancy]
+    drift_usd: DecimalStr = Field(description="Absolute drift found, in dollars")
+    unexplained_drift_count: int = Field(description="Discrepancies the engine cannot explain from its fills")
+    unknown_orders: list[str] = Field(description="Orders whose broker lookup failed")
+
+
+class StreamHealth(Strict):
+    connected: bool
+    last_update_at: Timestamp | None
+    reconnect_count: int
+    failed_reconnects: int
 
 
 class Status(Strict):
@@ -212,6 +225,7 @@ class Status(Strict):
     positions: int | None = None
     risk: Risk | None = None
     last_reconciliation: Reconciliation | None = None
+    stream: StreamHealth | None = None
 
 
 class TradingHealth(Strict):

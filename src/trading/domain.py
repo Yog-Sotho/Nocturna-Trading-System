@@ -53,6 +53,7 @@ class TimeInForce(StrEnum):
 
 class OrderStatus(StrEnum):
     PENDING_NEW = "pending_new"  # created locally, not yet acknowledged by the broker
+    UNKNOWN = "unknown"  # sent, but the broker's answer was lost: it may or may not exist
     NEW = "new"
     PARTIALLY_FILLED = "partially_filled"
     PENDING_CANCEL = "pending_cancel"
@@ -73,11 +74,17 @@ class OrderStatus(StrEnum):
 _TERMINAL = frozenset({OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
 
 # Fills can race a cancel request, and a broker may report a fill without a
-# separate acknowledgement, so those transitions are allowed.
+# separate acknowledgement, so those transitions are allowed. UNKNOWN is the
+# state of a submit whose answer was lost: from it the order may turn out to
+# be anything the broker reports, including filled.
 _ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
     OrderStatus.PENDING_NEW: frozenset({
-        OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED,
+        OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED,
         OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED,
+    }),
+    OrderStatus.UNKNOWN: frozenset({
+        OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED,
+        OrderStatus.PENDING_CANCEL, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED,
     }),
     OrderStatus.NEW: frozenset({
         OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED, OrderStatus.PENDING_CANCEL,
@@ -250,7 +257,14 @@ class Fill:
 
 @dataclass(frozen=True)
 class OrderUpdate:
-    """A broker report about an order, optionally carrying a fill."""
+    """A broker report about an order, optionally carrying a fill.
+
+    ``filled_qty`` / ``avg_fill_price`` / ``fill_id`` carry what the broker
+    reports about fills already executed, even when no per-execution Fill
+    object is available (e.g. an order recovered from the broker after a
+    lost submit answer): the order's quantities are updated, but no fill is
+    booked in the ledger from them, so nothing is counted twice.
+    """
 
     client_order_id: str
     status: OrderStatus
@@ -258,6 +272,9 @@ class OrderUpdate:
     fill: Fill | None = None
     broker_order_id: str | None = None
     reason: str = ""
+    filled_qty: Decimal | None = None
+    avg_fill_price: Decimal | None = None
+    fill_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +317,14 @@ class Order:
         fill = update.fill
         if fill is not None and fill.fill_id in self.fill_ids:
             return self  # replayed execution report
+        if self.status.is_terminal:
+            # A fill can arrive after the terminal state was recorded (the fill
+            # and the cancel raced, or the order was recovered from the broker
+            # after its fill). Update the quantities, never resurrect the order.
+            if fill is None and update.filled_qty is None:
+                raise InvalidTransitionError(
+                    f"{self.client_order_id}: {self.status} is terminal, cannot move to {update.status}")
+            return self._with_fill(update, fill)
         if update.status != self.status and update.status not in _ALLOWED_TRANSITIONS.get(self.status, ()):
             raise InvalidTransitionError(f"{self.client_order_id}: {self.status} -> {update.status}")
 
@@ -313,6 +338,15 @@ class Order:
             notional = (self.avg_fill_price or Decimal("0")) * self.filled_qty + fill.price * fill.qty
             avg_price = notional / filled_qty
             fill_ids = self.fill_ids | {fill.fill_id}
+        elif update.filled_qty is not None:
+            # Broker-reported quantities without a per-execution fill: take the
+            # broker's numbers, never go backwards.
+            filled_qty = max(self.filled_qty, update.filled_qty)
+            if filled_qty > self.request.qty:
+                raise InvalidTransitionError(f"{self.client_order_id}: fill exceeds order quantity")
+            avg_price = update.avg_fill_price if update.avg_fill_price is not None else avg_price
+            if update.fill_id is not None:
+                fill_ids = self.fill_ids | {update.fill_id}
 
         return replace(
             self,
@@ -324,3 +358,26 @@ class Order:
             reason=update.reason or self.reason,
             fill_ids=fill_ids,
         )
+
+    def _with_fill(self, update: OrderUpdate, fill: Fill | None) -> Order:
+        """Update quantities on a terminal order from a late fill report."""
+        filled_qty, avg_price, fill_ids = self.filled_qty, self.avg_fill_price, self.fill_ids
+        if fill is not None:
+            if fill.symbol != self.request.symbol or fill.side != self.request.side:
+                raise InvalidTransitionError(f"{self.client_order_id}: fill does not match the order")
+            filled_qty = self.filled_qty + fill.qty
+            if filled_qty > self.request.qty:
+                raise InvalidTransitionError(f"{self.client_order_id}: fill exceeds order quantity")
+            notional = (self.avg_fill_price or Decimal("0")) * self.filled_qty + fill.price * fill.qty
+            avg_price = notional / filled_qty
+            fill_ids = self.fill_ids | {fill.fill_id}
+        elif update.filled_qty is not None:
+            filled_qty = max(self.filled_qty, update.filled_qty)
+            if filled_qty > self.request.qty:
+                raise InvalidTransitionError(f"{self.client_order_id}: fill exceeds order quantity")
+            avg_price = update.avg_fill_price if update.avg_fill_price is not None else avg_price
+            if update.fill_id is not None:
+                fill_ids = self.fill_ids | {update.fill_id}
+        return replace(self, updated_at=update.timestamp,
+                       broker_order_id=update.broker_order_id or self.broker_order_id,
+                       filled_qty=filled_qty, avg_fill_price=avg_price, fill_ids=fill_ids)

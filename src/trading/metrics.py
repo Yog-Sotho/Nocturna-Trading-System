@@ -78,6 +78,17 @@ def render(views: Mapping[str, Any]) -> str:
     if report is not None:
         out.value("nocturna_reconciliation_in_sync", "1 when the last reconciliation found nothing to correct",
                   report["in_sync"])
+        out.value("nocturna_reconciliation_drift_usd", "Absolute drift found by the last reconciliation, in dollars",
+                  report.get("drift_usd"))
+        out.value("nocturna_unexplained_drift_count", "Discrepancies the engine cannot explain from its fills",
+                  report.get("unexplained_drift_count"))
+        out.value("nocturna_reconciliation_last_success_timestamp_seconds",
+                  "When the last reconciliation ran", datetime.fromisoformat(report["at"]).timestamp())
+    stream = status.get("stream") or {}
+    out.value("nocturna_stream_connected", "1 while the trade-update websocket is up",
+              stream.get("connected"))
+    out.value("nocturna_stream_reconnects", "Trade-update stream reconnects since the engine started",
+              stream.get("reconnect_count"))
     positions = (views.get("positions") or {}).get("positions", [])
     out.gauge("nocturna_position_market_value_usd", "Market value of each position",
               [({"symbol": p["symbol"]}, float(p["market_value"])) for p in positions])

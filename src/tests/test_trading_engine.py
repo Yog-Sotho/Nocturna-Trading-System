@@ -409,6 +409,92 @@ class TestEngine:
         engine.resume()
         assert len(_feed_day(clock, engine, 5)) == 1
 
+    def test_halt_that_cannot_verify_a_cancel_reports_failure(self):
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)  # the buy order is working; it only fills on the next bar
+        assert engine.open_orders()
+        broker.cancel = lambda cid: False  # the broker never confirms the cancel
+        with pytest.raises(RuntimeError, match="FAILED to cancel"):
+            engine.halt("drill")
+        assert any(e.kind == "broker_error" and "FAILED to cancel" in e.detail for e in events)
+        assert engine.risk.halted  # the halt itself still stands
+
+    def test_halt_when_cancel_itself_raises_reports_failure(self):
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)
+        broker.cancel = lambda cid: (_ for _ in ()).throw(RuntimeError("broker down"))
+        with pytest.raises(RuntimeError, match="FAILED to cancel"):
+            engine.halt("drill")
+        assert any(e.kind == "broker_error" and "FAILED to cancel" in e.detail for e in events)
+
+    def test_an_unknown_submit_update_keeps_the_order_open(self):
+        from src.trading.domain import OrderUpdate
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)
+        [order] = engine.open_orders()
+        engine.on_order_update(OrderUpdate(order.client_order_id, OrderStatus.UNKNOWN, clock.now(),
+                                           reason="submission failed"))
+        assert engine.orders[order.client_order_id].status.is_open
+        assert any(e.kind == "broker_error" and "state unknown" in e.detail for e in events)
+
+    def test_an_impossible_broker_update_is_reported_not_applied(self):
+        from src.trading.domain import OrderUpdate
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)
+        _feed_day(clock, engine, 3)  # the buy fills
+        [order] = [o for o in engine.orders.values() if o.status is OrderStatus.FILLED]
+        engine.on_order_update(OrderUpdate(order.client_order_id, OrderStatus.NEW, clock.now()))
+        assert engine.orders[order.client_order_id].status is OrderStatus.FILLED
+        assert any(e.kind == "broker_error" and "broker update:" in e.detail for e in events)
+
+    def test_a_strategy_returning_no_targets_is_excluded(self):
+        clock, _, engine, events = _engine(_Fixed(None, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)  # failure 1: no targets at all
+        _feed_day(clock, engine, 3)  # failure 2
+        _feed_day(clock, engine, 4)  # failure 3: excluded and alerted
+        assert any(e.kind == "strategy_error" and "excluded" in e.detail for e in events)
+        assert _feed_day(clock, engine, 5) == []
+
+    def test_liquidation_waits_for_orders_to_appear_at_the_broker(self):
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)
+        _feed_day(clock, engine, 3)
+        real_open_orders, calls = broker.open_orders, []
+
+        def delayed():
+            calls.append(1)
+            return [] if len(calls) <= 2 else real_open_orders()  # the broker lags two polls
+        broker.open_orders = delayed
+        [close] = engine.halt("drill", flatten=True)
+        assert len(calls) >= 3  # it waited instead of adopting an empty list
+        assert engine.orders[close].request.side is Side.SELL
+
+    def test_liquidation_reports_orders_that_never_appear(self):
+        clock, broker, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)
+        _feed_day(clock, engine, 3)
+        real_close_all = broker.close_all
+        broker.close_all = lambda: real_close_all() + ["broker:ghost-1"]  # never appears in open_orders
+        closed = engine.halt("drill", flatten=True)
+        assert "broker:ghost-1" in closed  # labelled as a broker id, never mistaken for one
+
+    def test_a_strategy_failing_three_bars_is_excluded(self):
+        def boom():
+            raise RuntimeError("bug")
+        clock, _, engine, events = _engine(_Fixed({"SPY": 0.5}, instruments=(SPY,)))
+        _feed_day(clock, engine, 2)  # first targets land
+        assert engine._targets
+        strategy = engine.allocations[0].strategy
+        strategy.target_weights = lambda ctx: (_ for _ in ()).throw(RuntimeError("bug"))
+        _feed_day(clock, engine, 3)  # failure 1: last weights are kept for this bar
+        assert engine._targets
+        _feed_day(clock, engine, 4)  # failure 2: last weights expire
+        assert not engine._targets
+        _feed_day(clock, engine, 5)  # failure 3: excluded and alerted
+        assert any(e.kind == "strategy_error" and "excluded" in e.detail for e in events)
+        assert _feed_day(clock, engine, 6) == []
+        assert _feed_day(clock, engine, 6) == []
+
     def test_targets_are_capped_and_rejections_are_reported(self):
         clock, _, engine, events = _engine(_Fixed({"SPY": 0.9}, instruments=(SPY,)),
                                            risk=RiskGate(RiskLimits(max_position_weight=D("0.5"))))

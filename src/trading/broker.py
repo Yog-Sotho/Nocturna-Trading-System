@@ -57,7 +57,17 @@ class Broker(Protocol):
         """Send an order; acceptance, fills and rejections arrive as updates."""
         ...
 
-    def cancel(self, client_order_id: str) -> None:
+    def cancel(self, client_order_id: str) -> bool:
+        """
+        Ask the broker to cancel a working order. True only when the order is
+        gone or terminal at the broker; False when cancellation could not be
+        verified. A halt that cannot verify cancellation must never report
+        success.
+        """
+        ...
+
+    def latest_price(self, symbol: str) -> Decimal | None:
+        """Best-effort latest trade price, or None when unavailable."""
         ...
 
     def on_bars(self, bars: Mapping[str, Bar]) -> None:
@@ -182,9 +192,11 @@ class SimulatedBroker:
         self._working[request.client_order_id] = _Working(order.apply(accepted), self._sequence)
         self._emit(accepted)
 
-    def cancel(self, client_order_id: str) -> None:
+    def cancel(self, client_order_id: str) -> bool:
         if client_order_id in self._working:
             self._finish(client_order_id, OrderStatus.CANCELED, self.clock.now(), "canceled")
+            return True
+        return False
 
     def on_bars(self, bars: Mapping[str, Bar]) -> None:
         for client_order_id, working in sorted(self._working.items(), key=lambda kv: kv[1].sequence):
@@ -195,6 +207,11 @@ class SimulatedBroker:
 
     def positions(self) -> dict[str, Decimal]:
         return {s: p.qty for s, p in self._book.positions.items()}
+
+    def latest_price(self, symbol: str) -> Decimal | None:
+        # The simulated broker has no market-data feed of its own; the
+        # engine's own prices and the ledger entry price are the marks.
+        return None
 
     def cost_basis(self) -> dict[str, tuple[Decimal, Decimal]]:
         return {s: (p.qty, p.cost) for s, p in self._book.positions.items()}

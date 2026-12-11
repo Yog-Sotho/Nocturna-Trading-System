@@ -53,10 +53,13 @@ def status_view(configured: bool, status: ServiceStatus | None) -> dict[str, Any
         risk = snapshot.risk
         data['risk'] = {
             'halt_kind': risk.halt_kind or None, 'drawdown': num(risk.drawdown),
+            'cumulative_drawdown': num(risk.cumulative_drawdown),
             'high_water_mark': num(risk.high_water_mark), 'cooling_down': risk.cooling_down,
             'orders_today': risk.orders_today, 'turnover_today': num(risk.turnover_today),
             'predicted_volatility': risk.predicted_volatility,
             'volatility_scale': num(risk.volatility_scale), 'drawdown_scale': num(risk.drawdown_scale),
+            'kill_count': risk.kill_count,
+            'lockout_until': risk.lockout_until.isoformat() if risk.lockout_until else None,
         }
     report = status.last_reconciliation
     if report is not None:
@@ -64,7 +67,12 @@ def status_view(configured: bool, status: ServiceStatus | None) -> dict[str, Any
             'at': report.timestamp.isoformat(), 'in_sync': report.in_sync,
             'discrepancies': [{'item': d.item, 'engine': num(d.engine), 'broker': num(d.broker)}
                               for d in report.discrepancies],
+            'drift_usd': num(report.drift_usd),
+            'unexplained_drift_count': report.unexplained_drift_count,
+            'unknown_orders': list(report.unknown_orders),
         }
+    if status.stream is not None:
+        data['stream'] = status.stream
     return data
 
 

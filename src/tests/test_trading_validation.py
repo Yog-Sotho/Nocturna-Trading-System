@@ -276,7 +276,10 @@ def _bars(start=date(2014, 1, 2), end=date(2025, 12, 31)):
             "IEF": daily_bars(IEF, start, end, 80.0, seed=2, drift=0.0001, vol=0.004)}
 
 
-LOOSE = RiskLimits(max_drawdown=D("0.5"), daily_loss_limit=D("0.5"))
+LOOSE = RiskLimits(max_drawdown=D("0.5"), daily_loss_limit=D("0.5"),
+                   # A loose validation gate must loosen the cumulative cap too:
+                   # it has to stay at least the per-episode kill limit.
+                   max_cumulative_drawdown=D("0.5"))
 CONFIG = BacktestConfig(start=datetime(2015, 1, 2, tzinfo=UTC), end=datetime(2021, 1, 1, tzinfo=UTC),
                         risk_limits=LOOSE)
 WF = WalkForwardConfig(train_months=24, test_months=12)

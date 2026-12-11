@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -266,6 +267,7 @@ class AlertDispatcher:
         self._retry_delays = retry_delays
         self._lock = threading.Lock()
         self._sent: dict[str, datetime] = {}
+        self._inflight: set[str] = set()
         self._background = _Background("alerts")
 
     @property
@@ -296,27 +298,57 @@ class AlertDispatcher:
             now = self._now()
             with self._lock:
                 self._sent = {k: at for k, at in self._sent.items() if now - at < self._window}
-                if alert.key in self._sent:
+                if alert.key in self._sent or alert.key in self._inflight:
                     return
-                self._sent[alert.key] = now
-        if not self._background.submit(lambda: self._deliver(alert)):
+                self._inflight.add(alert.key)
+        if not self._background.submit(lambda: self._deliver_and_record(alert)):
             logger.error("Too many alerts waiting; dropped: %s", alert.title)
+            if alert.key:
+                with self._lock:
+                    self._inflight.discard(alert.key)
 
-    def _deliver(self, alert: Alert) -> None:
+    def _deliver_and_record(self, alert: Alert) -> None:
+        delivered = self._deliver(alert)
+        if alert.key:
+            with self._lock:
+                self._inflight.discard(alert.key)
+                # Dedup is recorded only on actual delivery: a failed send
+                # does not silence the next attempt.
+                if delivered:
+                    self._sent[alert.key] = self._now()
+
+    def _send_to_sink(self, sink: Sink, alert: Alert) -> bool:
+        """Send to one sink, with retries; True when it was delivered."""
+        for attempt, delay in enumerate((0.0, *self._retry_delays), start=1):
+            time.sleep(delay)
+            try:
+                sink.send(alert)
+                return True
+            except Exception as e:
+                logger.warning("Alert via %s failed (attempt %d): %s", sink.name, attempt, _describe_failure(e))
+                if not _retryable(e):
+                    return False
+        return False
+
+    def _deliver(self, alert: Alert) -> bool:
+        """
+        Send to every channel in use. Sinks run in parallel, so one sink's
+        retries never delay a safety alert to another channel.
+
+        Returns:
+            True when at least one channel received the alert.
+        """
         choices = self._current_choices()
         if not choices.sends(alert.category):
             logger.info("Alert not sent (%s alerts are turned off): %s", alert.category, alert.title)
-            return
-        for sink in self._chosen_sinks(choices):
-            for attempt, delay in enumerate((0.0, *self._retry_delays), start=1):
-                time.sleep(delay)
-                try:
-                    sink.send(alert)
-                    break
-                except Exception as e:
-                    logger.warning("Alert via %s failed (attempt %d): %s", sink.name, attempt, _describe_failure(e))
-                    if not _retryable(e):
-                        break
+            return False
+        sinks = self._chosen_sinks(choices)
+        if len(sinks) == 1:
+            return self._send_to_sink(sinks[0], alert)
+        with ThreadPoolExecutor(max_workers=len(sinks), thread_name_prefix="alert-sink") as pool:
+            # Consume every result: any() would short-circuit and the map
+            # iterator cancels the futures it never yielded.
+            return any(list(pool.map(lambda sink: self._send_to_sink(sink, alert), sinks)))
 
     def flush(self, timeout: float = 30.0) -> bool:
         return self._background.flush(timeout)
@@ -389,6 +421,9 @@ def event_alert(event: EngineEvent) -> Alert | None:
                          f"at {fill.price}, fee {fill.fee} (client order {fill.client_order_id})", category="fills")
         case "reconciled":
             return Alert("Positions corrected from the broker", detail, key="reconciled", category="warnings")
+        case "reconciliation_stale":
+            return Alert("No reconciliation for 15 minutes", detail, urgent=True,
+                         key="reconciliation_stale", category="problems")
     return None
 
 
@@ -450,6 +485,7 @@ class EngineMonitor:
         self._state: str | None = None
         self._error: str | None = None
         self._cooling_down = False
+        self._stream_down = False
 
     def __call__(self, views: Mapping[str, Any]) -> None:
         status = views["status"]
@@ -465,6 +501,21 @@ class EngineMonitor:
                 "Daily loss limit reached",
                 f"No new orders until the next New York trading day (equity {status.get('equity')})",
                 urgent=True, key="cooling_down", category="safety"))
+        # Trade-update stream watchdog: alert once the stream has been down
+        # with 2 failed reconnects, and once when it comes back.
+        stream = status.get("stream") or {}
+        if stream:
+            down = not stream.get("connected") and stream.get("failed_reconnects", 0) >= 2
+            if down and not self._stream_down:
+                self._alerts.notify(Alert(
+                    "Trade-update stream disconnected",
+                    f"{stream.get('failed_reconnects')} failed reconnects; fills arrive only via reconciliation",
+                    urgent=True, key="stream_disconnected"))
+            elif not down and self._stream_down:
+                self._alerts.notify(Alert("Trade-update stream reconnected",
+                                          f"{stream.get('reconnect_count', 0)} reconnects",
+                                          category="lifecycle"))
+            self._stream_down = down
         self._state, self._error, self._cooling_down = state, error, cooling_down
         if self._heartbeat is not None and state in ("running", "failed"):
             self._heartbeat.beat(state == "running", _summary(status))

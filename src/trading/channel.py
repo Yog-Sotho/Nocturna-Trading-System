@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flask import Flask
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from src.models.trading import EngineCommand, EngineStatusRecord
 from src.models.user import db
@@ -68,18 +68,64 @@ class EngineChannel:
             row.instance, row.document, row.heartbeat_at = instance, document, self._now()
             db.session.commit()
 
+    def claim_status(self, instance: str, stale_after: timedelta) -> bool:
+        """
+        Atomically claim the engine-status row for one worker instance.
+
+        True when nothing is published yet, when this very instance held it,
+        when the published worker is stopped, or when its heartbeat is stale.
+        The claim itself is a conditional UPDATE on the heartbeat and instance
+        just read, so two workers starting together cannot both win it.
+        """
+        now = self._now()
+        with self._app.app_context():
+            row = db.session.get(EngineStatusRecord, 1)
+            if row is None:
+                # Nothing published yet: claim the row with a full stopped
+                # views document, which the first publish overwrites. A bare
+                # {"status": ...} would make readers see a document without
+                # positions/targets/working.
+                db.session.add(EngineStatusRecord(id=1, instance=instance,
+                                                  document={"status": {"state": "stopped"},
+                                                            "positions": None, "targets": None, "working": []},
+                                                  heartbeat_at=now))
+                db.session.commit()
+                return True
+            document, at, owner = dict(row.document), row.heartbeat_at, row.instance
+            state = document.get("status", {}).get("state")
+            if owner != instance and state != "stopped" and now - at <= stale_after:
+                return False
+            claimed = getattr(db.session.execute(
+                update(EngineStatusRecord).where(EngineStatusRecord.id == 1,
+                                                 EngineStatusRecord.heartbeat_at == at,
+                                                 EngineStatusRecord.instance == owner)
+                .values(instance=instance, heartbeat_at=now)), "rowcount", 0)
+            db.session.commit()
+            return claimed == 1
+
     def take_pending(self) -> list[tuple[int, str, dict[str, Any]]]:
-        """Pending commands oldest first, now marked running; expired ones are marked so and skipped."""
+        """Pending commands oldest first, now marked running; expired ones are marked so and skipped.
+
+        Each claim is a conditional ``UPDATE ... WHERE status='pending'``, so
+        two workers starting together cannot claim the same command.
+        """
         now = self._now()
         out = []
         with self._app.app_context():
             pending = select(EngineCommand).where(EngineCommand.status == "pending").order_by(EngineCommand.id)
             for row in db.session.scalars(pending).all():
                 if row.expires_at is not None and row.expires_at < now:
-                    row.status, row.completed_at = "expired", now
+                    db.session.execute(
+                        update(EngineCommand).where(EngineCommand.id == row.id,
+                                                    EngineCommand.status == "pending")
+                        .values(status="expired", completed_at=now))
                 else:
-                    row.status = "running"
-                    out.append((row.id, row.kind, dict(row.payload)))
+                    claimed = getattr(db.session.execute(
+                        update(EngineCommand).where(EngineCommand.id == row.id,
+                                                    EngineCommand.status == "pending")
+                        .values(status="running")), "rowcount", 0)
+                    if claimed == 1:
+                        out.append((row.id, row.kind, dict(row.payload)))
             db.session.commit()
         return out
 

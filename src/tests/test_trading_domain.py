@@ -146,6 +146,55 @@ class TestOrderLifecycle:
         order = order.apply(self._update(OrderStatus.FILLED, _fill(1, Side.BUY, "10", "100")))
         assert order.status is OrderStatus.FILLED
 
+    def test_late_fill_after_a_terminal_state_updates_quantities_without_resurrecting(self):
+        order = self._order().apply(self._update(OrderStatus.NEW))
+        order = order.apply(self._update(OrderStatus.CANCELED))
+        assert order.status is OrderStatus.CANCELED
+        # The fill raced the cancel: quantities update, the order stays canceled
+        order = order.apply(self._update(OrderStatus.CANCELED, _fill(1, Side.BUY, "4", "100")))
+        assert order.status is OrderStatus.CANCELED
+        assert order.filled_qty == D("4") and order.avg_fill_price == D("100")
+
+    def test_unknown_submit_state_can_resolve_to_any_broker_outcome(self):
+        order = self._order().apply(OrderUpdate("o1", OrderStatus.UNKNOWN, T0 + timedelta(minutes=1),
+                                                reason="submission failed"))
+        assert order.status is OrderStatus.UNKNOWN and order.status.is_open
+        order = order.apply(self._update(OrderStatus.FILLED, _fill(1, Side.BUY, "10", "100")))
+        assert order.status is OrderStatus.FILLED
+
+    def test_broker_reported_quantities_update_an_order_without_a_fill_object(self):
+        order = self._order().apply(self._update(OrderStatus.NEW))
+        update = OrderUpdate("o1", OrderStatus.PARTIALLY_FILLED, T0 + timedelta(minutes=1),
+                             filled_qty=D("4"), avg_fill_price=D("100"), fill_id="alpaca:b1:4")
+        order = order.apply(update)
+        assert order.filled_qty == D("4") and order.avg_fill_price == D("100")
+        assert "alpaca:b1:4" in order.fill_ids
+
+    def test_broker_reported_quantities_that_overfill_are_rejected(self):
+        order = self._order("5").apply(self._update(OrderStatus.NEW))
+        update = OrderUpdate("o1", OrderStatus.PARTIALLY_FILLED, T0 + timedelta(minutes=1),
+                             filled_qty=D("6"), avg_fill_price=D("100"))
+        with pytest.raises(InvalidTransitionError, match="exceeds"):
+            order.apply(update)
+
+    def test_late_broker_reported_quantities_update_a_terminal_order(self):
+        order = self._order().apply(self._update(OrderStatus.NEW))
+        order = order.apply(self._update(OrderStatus.CANCELED))
+        update = OrderUpdate("o1", OrderStatus.CANCELED, T0 + timedelta(minutes=1),
+                             filled_qty=D("4"), avg_fill_price=D("100"), fill_id="alpaca:b1:4")
+        order = order.apply(update)
+        assert order.status is OrderStatus.CANCELED  # still terminal
+        assert order.filled_qty == D("4") and order.avg_fill_price == D("100")
+        assert "alpaca:b1:4" in order.fill_ids
+
+    def test_a_late_fill_that_does_not_match_or_overfills_is_rejected(self):
+        order = self._order().apply(self._update(OrderStatus.NEW))
+        order = order.apply(self._update(OrderStatus.CANCELED))
+        with pytest.raises(InvalidTransitionError, match="does not match"):
+            order.apply(self._update(OrderStatus.CANCELED, _fill(1, Side.SELL, "4", "100")))
+        with pytest.raises(InvalidTransitionError, match="exceeds"):
+            order.apply(self._update(OrderStatus.CANCELED, _fill(1, Side.BUY, "11", "100")))
+
     def test_overfill_rejected(self):
         with pytest.raises(InvalidTransitionError, match="exceeds"):
             self._order("5").apply(self._update(OrderStatus.FILLED, _fill(1, Side.BUY, "6", "100")))

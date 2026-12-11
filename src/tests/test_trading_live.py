@@ -20,6 +20,7 @@ from src.trading.broker import SimulatedBroker
 from src.trading.clock import SimulatedClock
 from src.trading.data import InMemoryBarSource
 from src.trading.domain import (
+    DAILY,
     AssetClass,
     OrderRequest,
     OrderStatus,
@@ -75,6 +76,9 @@ class FakeTradingClient:
 
     def cancel_order_by_id(self, order_id):
         self.cancelled.append(order_id)
+        for order in self.orders.values():
+            if order.id == order_id:
+                order.status = "canceled"
 
     def cancel_orders(self):
         # alpaca-py returns one CancelOrderResponse (id, HTTP status) per open order
@@ -147,11 +151,12 @@ class TestAlpacaBrokerOrders:
         broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
         assert updates[-1].status is OrderStatus.REJECTED and "insufficient buying power" in updates[-1].reason
 
-    def test_network_failure_checks_whether_the_order_exists(self):
+    def test_network_failure_is_unknown_not_rejected(self):
         client, broker, updates = _alpaca()
         client.fail_with = ConnectionError("reset")
         broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
-        assert updates[-1].status is OrderStatus.REJECTED and "ConnectionError" in updates[-1].reason
+        # C3: a lost answer must not be emitted as REJECTED — the order may exist
+        assert updates[-1].status is OrderStatus.UNKNOWN and "ConnectionError" in updates[-1].reason
         # ...but if it reached Alpaca after all, its real status is reported
         client.orders["nt-2"] = _alpaca_order("nt-2", status="accepted")
         broker.submit(OrderRequest("nt-2", "SPY", Side.BUY, D("10")))
@@ -160,9 +165,43 @@ class TestAlpacaBrokerOrders:
     def test_cancel_uses_the_broker_id(self):
         client, broker, _ = _alpaca()
         broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
-        broker.cancel("nt-1")
+        assert broker.cancel("nt-1") is True
         assert client.cancelled == [client.orders["nt-1"].id]
-        broker.cancel("unknown")  # logged, not raised
+        assert broker.cancel("unknown") is True  # the broker does not know it: nothing to cancel
+
+    def test_cancel_returns_false_when_the_order_stays_open(self):
+        client, broker, _ = _alpaca()
+        broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
+        # The broker accepts the cancel but the order stays open: unverified
+        client.cancel_order_by_id = lambda order_id: client.cancelled.append(order_id)
+        assert broker.cancel("nt-1") is False
+
+    def test_cancel_retries_a_transient_failure(self):
+        client, broker, _ = _alpaca()
+        broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
+        attempts = {"n": 0}
+        real = client.cancel_order_by_id
+
+        def flaky(order_id):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise ConnectionError("reset")
+            real(order_id)
+
+        client.cancel_order_by_id = flaky
+        assert broker.cancel("nt-1") is True
+        assert attempts["n"] == 2
+
+    def test_recovered_order_carries_its_fills(self):
+        client, broker, updates = _alpaca()
+        client.orders["nt-1"] = _alpaca_order("nt-1", status="filled", filled_qty="10",
+                                              filled_avg_price="101.25")
+        client.fail_with = _api_error(422, "client_order_id must be unique")
+        broker.submit(OrderRequest("nt-1", "SPY", Side.BUY, D("10")))
+        update = updates[-1]
+        assert update.status is OrderStatus.FILLED
+        assert update.filled_qty == D("10") and update.avg_fill_price == D("101.25")
+        assert update.fill_id == f"alpaca:{client.orders['nt-1'].id}:10"
 
     def test_cancel_all_uses_alpacas_cancel_all(self):
         client, broker, _ = _alpaca()
@@ -256,15 +295,19 @@ class TestTradeUpdateStream:
         received = []
 
         class FakeStream:
+            def __init__(self):
+                self.stopped = threading.Event()
+
             def subscribe_trade_updates(self, handler):
                 self.handler = handler
 
             def run(self):
                 asyncio.run(self.handler("first"))
                 asyncio.run(self.handler("second"))
+                self.stopped.wait(5)  # stay connected until stop() is called
 
             def stop(self):
-                pass
+                self.stopped.set()
 
         def on_update(update):
             received.append(update)
@@ -273,9 +316,68 @@ class TestTradeUpdateStream:
 
         stream = TradeUpdateStream(api_key="k", secret_key="s", on_update=on_update, stream=FakeStream())
         stream.start()
-        stream._thread.join(5)
+        time.sleep(0.2)
+        assert stream.is_alive() and stream.last_update_at is not None
         stream.stop()
+        stream._thread.join(5)
         assert received == ["first", "second"]
+
+    def test_reconnects_with_backoff_and_alerts_after_two_fast_failures(self):
+        runs = []
+        disconnects = []
+
+        class FlakyStream:
+            def subscribe_trade_updates(self, handler):
+                pass
+
+            def run(self):
+                runs.append(1)  # dies immediately: a failed reconnect
+
+            def stop(self):
+                pass
+
+        stream = TradeUpdateStream(api_key="k", secret_key="s", on_update=lambda u: None,
+                                   stream=FlakyStream(), on_disconnect=disconnects.append,
+                                   backoff=(0.01, 0.02, 0.03))
+        stream.start()
+        deadline = time.monotonic() + 5
+        while (len(disconnects) < 1 or stream.reconnect_count < 2) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stream.stop()
+        stream._thread.join(5)
+        assert disconnects == [2]  # alerted after exactly 2 failed reconnects
+        assert stream.reconnect_count >= 2 and stream.failed_reconnects >= 2
+
+    def test_reconnect_after_a_drop_delivers_fills_again(self):
+        import asyncio
+        received = []
+        calls = {"n": 0}
+
+        class DroppingStream:
+            def subscribe_trade_updates(self, handler):
+                self.handler = handler
+
+            def run(self):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    asyncio.run(self.handler("before-drop"))
+                    return  # the websocket drops
+                asyncio.run(self.handler("after-reconnect"))
+                time.sleep(0.05)
+
+            def stop(self):
+                pass
+
+        stream = TradeUpdateStream(api_key="k", secret_key="s", on_update=received.append,
+                                   stream=DroppingStream(), backoff=(0.01,))
+        stream.start()
+        deadline = time.monotonic() + 5
+        while received != ["before-drop", "after-reconnect"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stream.stop()
+        stream._thread.join(5)
+        assert received == ["before-drop", "after-reconnect"]
+        assert stream.reconnect_count >= 1
 
 
 # -- engine service -------------------------------------------------------------------
@@ -405,6 +507,145 @@ class TestEngineService:
         assert status.next_poll == due + timedelta(minutes=1)
 
 
+# -- Phase 1: reconciliation, stream watchdog, chaos --------------------------------
+
+class _StubStream:
+    """A trade-update stream stub: the service watches reconnect_count."""
+
+    def __init__(self):
+        self.reconnect_count = 0
+        self.failed_reconnects = 0
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+    def stream_status(self):
+        return {"connected": True, "last_update_at": None,
+                "reconnect_count": self.reconnect_count, "failed_reconnects": 0}
+
+
+class TestReconciliationPhase1:
+    def test_positions_reconcile_runs_while_orders_are_working(self):
+        from src.trading.reconcile import reconcile_orders, reconcile_positions
+        clock, broker, service, _ = _service()
+        service.prepare()
+        assert service.engine.open_orders()  # a GTC/DAY order is working (C2's old gate)
+        # An external trade at the broker: the engine's book is now wrong
+        broker._book.adjust_position("SPY", D("5"), D("500"))
+        broker._book.adjust_cash(D("-2500"))
+        discrepancies, unpriced, drift = reconcile_positions(service.engine, broker)
+        assert {d.item for d in discrepancies} == {"SPY", "cash"}
+        assert service.engine.ledger.position("SPY").qty == broker.positions()["SPY"]
+        assert service.engine.ledger.cash == broker.cash()
+        assert drift > 0 and not unpriced
+        # Order adoption is the separate part: with no order update waiting it runs too
+        adopted, closed, unknown = reconcile_orders(service.engine, broker)
+        assert not unknown
+
+    def test_lookup_failure_leaves_an_order_unknown_not_canceled(self):
+        from src.trading.reconcile import reconcile_orders
+        clock, broker, service, _ = _service()
+        service.prepare()
+        orders = service.engine.open_orders()
+        assert orders
+        broker.open_orders = lambda: []
+        broker.order = lambda cid: (_ for _ in ()).throw(ConnectionError("broker down"))
+        adopted, closed, unknown = reconcile_orders(service.engine, broker)
+        assert unknown == [o.client_order_id for o in orders] and closed == []
+        assert all(service.engine.orders[o.client_order_id].status.is_open for o in orders)
+
+    def test_an_order_the_broker_reports_open_is_adopted_not_canceled(self):
+        from src.trading.reconcile import reconcile_orders
+        clock, broker, service, _ = _service()
+        service.prepare()
+        orders = service.engine.open_orders()
+        by_id = {o.client_order_id: o for o in orders}
+        broker.open_orders = lambda: []  # open_orders() missed it (e.g. a truncated page)
+        broker.order = lambda cid: by_id[cid]
+        adopted, closed, unknown = reconcile_orders(service.engine, broker)
+        assert adopted == [o.client_order_id for o in orders] and closed == [] and unknown == []
+
+    def test_an_order_the_broker_does_not_know_is_canceled(self):
+        from src.trading.reconcile import reconcile_orders
+        clock, broker, service, _ = _service()
+        service.prepare()
+        orders = service.engine.open_orders()
+        broker.open_orders = lambda: []
+        broker.order = lambda cid: None  # 404: it never reached the broker
+        adopted, closed, unknown = reconcile_orders(service.engine, broker)
+        assert closed == [o.client_order_id for o in orders]
+        assert all(service.engine.orders[o.client_order_id].status is OrderStatus.CANCELED
+                   for o in orders)
+
+    def test_reconciliation_report_carries_drift(self):
+        from src.trading.reconcile import reconcile
+        clock, broker, service, _ = _service()
+        service.prepare()
+        broker._book.adjust_cash(D("500"))  # a deposit the engine did not see
+        report = reconcile(service.engine, broker)
+        assert report.drift_usd == D("500") and report.unexplained_drift_count == 1
+        assert not report.in_sync
+
+    def test_stream_reconnect_forces_reconciliation(self):
+        clock, broker, service, _ = _service(stream=_StubStream())
+        service.prepare()
+        before = service.status().last_reconciliation
+        service._stream.reconnect_count = 1  # the stream dropped and came back
+        clock.advance_to(clock.now() + timedelta(minutes=1))
+        service.step()
+        after = service.status().last_reconciliation
+        assert after is not before and after.timestamp > before.timestamp
+
+    def test_no_reconciliation_for_15_minutes_is_alerted(self):
+        from src.trading.reconcile import ReconciliationReport
+        clock, broker, service, _ = _service()
+        events = []
+        service._listeners.append(events.append)
+        service.prepare()
+        service._last_reconciliation = ReconciliationReport(
+            clock.now() - timedelta(minutes=20), (), (), ())
+        clock.advance_to(clock.now() + timedelta(minutes=1))
+        service.step()
+        assert any(e.kind == "reconciliation_stale" for e in events)
+
+    def test_chaos_three_stream_drops_in_a_simulated_month(self):
+        stream = _StubStream()
+        clock, broker, service, _ = _service(stream=stream)
+        service.prepare()
+        # Fourteen trading days; the stream drops on days 4, 8 and 12
+        for day in range(3, 17):
+            _run_until(clock, service, ny(2026, 3, day, 12))
+            if day in (4, 8, 12):
+                stream.reconnect_count += 1
+                service.step()  # the watchdog forces a reconciliation on the reconnect
+                assert service.status().state == "running"
+        assert service.status().last_reconciliation.in_sync
+        snapshot = service.status().snapshot
+        assert {p.symbol: p.qty for p in snapshot.positions} == broker.positions()
+        assert snapshot.cash == broker.cash()
+
+
+class TestAlpacaBarSourcePhase1:
+    def test_one_bad_bar_quarantines_only_that_symbol(self):
+        from types import SimpleNamespace
+
+        from src.trading.data import AlpacaBarSource
+        clock = SimulatedClock(ny(2026, 3, 3, 12))
+        good = SimpleNamespace(timestamp=ny(2026, 3, 2), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0)
+        bad = SimpleNamespace(timestamp=ny(2026, 3, 2), open=100.0, high=90.0, low=99.0, close=100.5, volume=1000.0)
+        stocks = SimpleNamespace(get_stock_bars=lambda req: SimpleNamespace(data={"SPY": [bad], "IEF": [good]}))
+        source = AlpacaBarSource(clock, stock_client=stocks, crypto_client=SimpleNamespace())
+        bars = source.bars([SPY, IEF], DAILY, ny(2026, 3, 1), ny(2026, 3, 3))
+        assert bars["SPY"] == []  # quarantined for this poll
+        assert [b.close for b in bars["IEF"]] == [100.5]  # the other symbol still trades
+
+
 # -- recorder ---------------------------------------------------------------------------
 
 class TestEngineRecorder:
@@ -441,3 +682,21 @@ class TestEngineRecorder:
             recorder(SimpleNamespace(kind="fill", order=None, fill=fill, detail=""))
         with app.app_context():
             assert (TradingOrder.query.count(), TradingFill.query.count()) == before
+
+    def test_a_failed_write_alerts_and_writes_no_audit_event(self, app, db):
+        from src.models.user import AuditLog
+        from src.trading.alerts import AlertDispatcher
+        from src.trading.persistence import EngineRecorder
+        sent = []
+        dispatcher = AlertDispatcher([])
+        dispatcher._sinks = [SimpleNamespace(name="collect", send=lambda a: sent.append(a))]
+        recorder = EngineRecorder(app, alerts=dispatcher)
+        recorder._save_order = lambda order: (_ for _ in ()).throw(RuntimeError("database down"))
+        clock, broker, service, _ = _service()
+        service.prepare()
+        order = next(iter(service.engine.orders.values()))
+        recorder(SimpleNamespace(kind="order", order=order, fill=None, detail=""))
+        assert dispatcher.flush(5)
+        assert [a.title for a in sent] == ["Persistence failure"]
+        with app.app_context():
+            assert AuditLog.query.filter_by(event_type="ENGINE_ORDER").count() == 0

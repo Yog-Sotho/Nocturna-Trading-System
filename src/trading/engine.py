@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time as time_module
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ from .domain import (
     InvalidTransitionError,
     Order,
     OrderRequest,
+    OrderStatus,
     OrderType,
     OrderUpdate,
     Side,
@@ -87,8 +89,9 @@ class Allocation:
 class EngineEvent:
     """
     Something worth recording. ``kind`` is one of: order, fill, rejected,
-    strategy_error, broker_error, unknown_fill, reconciled, halt, resume,
-    kill_switch, risk_state (``data`` holds the risk state to persist).
+    strategy_error, broker_error, unknown_fill, reconciled,
+    reconciliation_stale, halt, resume, kill_switch, risk_state (``data``
+    holds the risk state to persist).
     """
 
     kind: str
@@ -115,6 +118,7 @@ class PositionView:
 @dataclass(frozen=True)
 class RiskView:
     drawdown: Decimal
+    cumulative_drawdown: Decimal
     high_water_mark: Decimal | None
     cooling_down: bool
     orders_today: int
@@ -123,6 +127,8 @@ class RiskView:
     volatility_scale: Decimal
     drawdown_scale: Decimal
     halt_kind: str
+    kill_count: int
+    lockout_until: datetime | None
 
 
 @dataclass(frozen=True)
@@ -218,6 +224,8 @@ class Engine:
             lookbacks[cash_sleeve.symbol] = 2  # a price and the bar before, for the risk gate's jump check
         self._history: dict[str, deque[Bar]] = {s: deque(maxlen=n) for s, n in lookbacks.items()}
         self._targets: dict[str, dict[str, Decimal]] = {}
+        #: Consecutive bars a strategy has failed or returned no targets
+        self._target_failures: dict[str, int] = {}
         self.orders: dict[str, Order] = {}
         self._open: dict[str, Order] = {}  # the working subset of ``orders``
         self.prices: dict[str, Decimal] = {}
@@ -260,6 +268,21 @@ class Engine:
         """Start of the newest bar held per symbol (where a data feed should resume)."""
         return {s: h[-1].start for s, h in self._history.items() if h}
 
+    def _note_target_failure(self, name: str, reason: str) -> None:
+        """
+        A strategy that errors or returns no targets for 3 consecutive bars is
+        excluded from that rebalance and alerted; its last weights expire
+        after 1 bar (they are dropped on the second consecutive failure).
+        """
+        failures = self._target_failures.get(name, 0) + 1
+        self._target_failures[name] = failures
+        if failures >= 2:
+            self._targets.pop(name, None)  # last weights expired
+        if failures == 3:
+            logger.warning("Strategy %s excluded after 3 consecutive failures: %s", name, reason)
+            self._emit("strategy_error",
+                       detail=f"{name} excluded from this rebalance after 3 consecutive failures: {reason}")
+
     def on_bars(self, bars: Mapping[str, Bar]) -> list[OrderRequest]:
         """
         Handle newly closed bars (at most one per symbol).
@@ -299,14 +322,17 @@ class Engine:
             try:
                 weights = strategy.target_weights(ctx)
                 if weights is None:
+                    self._note_target_failure(strategy.name, "returned no targets")
                     continue
                 unknown = set(weights) - set(symbols)
                 if unknown:
                     raise ValueError(f"targets for symbols outside the strategy: {sorted(unknown)}")
+                self._target_failures.pop(strategy.name, None)
                 self._targets[strategy.name] = {
                     s: _decimal(float(weights.get(s, 0.0))).quantize(WEIGHT_SCALE) for s in symbols}
             except Exception as e:
                 logger.exception("Strategy %s failed", strategy.name)
+                self._note_target_failure(strategy.name, str(e))
                 self._emit("strategy_error", detail=f"{strategy.name}: {e}")
         # Rebalance on every new bar, not only when targets change: volatility and
         # drawdown scaling move with the market. The rebalance band prevents churn.
@@ -514,12 +540,12 @@ class Engine:
         return decision
 
     def cancel_order(self, client_order_id: str) -> bool:
-        """Ask the broker to cancel a working order; False if the engine has no such open order."""
+        """Ask the broker to cancel a working order; False if the engine has no such open order,
+        or if the broker could not verify the cancellation."""
         order = self.orders.get(client_order_id)
         if order is None or not order.status.is_open:
             return False
-        self.broker.cancel(client_order_id)
-        return True
+        return self.broker.cancel(client_order_id)
 
     def on_order_update(self, update: OrderUpdate) -> None:
         """
@@ -533,6 +559,14 @@ class Engine:
             logger.warning("Update for unknown order %s (%s)", update.client_order_id, update.status)
             if update.fill is not None:
                 self._emit("unknown_fill", fill=update.fill)
+            return
+        if update.status is OrderStatus.UNKNOWN:
+            # The broker's answer was lost: the order may or may not exist.
+            # Keep it open, alert, and let the next reconciliation probe it.
+            self._emit("broker_error",
+                       detail=f"order {update.client_order_id} state unknown after submit: {update.reason}")
+            self._store(order)
+            self._emit("order", order=order)
             return
         try:
             order = order.apply(update)
@@ -567,17 +601,58 @@ class Engine:
         self._emit("halt", detail=reason)
         self.emit_risk_state()
         if not flatten:
+            failures = []
             for order in self.open_orders():
-                self.broker.cancel(order.client_order_id)
+                try:
+                    cancelled = self.broker.cancel(order.client_order_id)
+                except Exception:
+                    logger.exception("Cancel of %s failed during halt", order.client_order_id)
+                    cancelled = False
+                if not cancelled:
+                    failures.append(order.client_order_id)
+            if failures:
+                # A halt that cannot verify cancellation must alert as FAILED
+                # and never report success.
+                detail = (f"halt FAILED to cancel orders that may still be live at the broker: "
+                          f"{', '.join(failures)}")
+                self._emit("broker_error", detail=detail)
+                raise RuntimeError(detail)
             return []
         return self._liquidate()
 
     def _liquidate(self) -> list[str]:
+        """
+        Liquidate via the broker and adopt the liquidation orders.
+
+        Alpaca creates liquidation orders asynchronously, so the broker is
+        polled until they appear (up to 2s) before adopting them; an order
+        adopted before it exists would be lost. Returns the adopted orders'
+        client order ids, plus any close-all id that never appeared, labelled
+        as a broker id (``broker:<id>``) so it is never mistaken for one.
+        """
         ids = self.broker.close_all()
-        for order in self.broker.open_orders():
-            if order.client_order_id not in self.orders:
-                self.sync_order(order)
-        return ids
+        wanted_broker = {i.removeprefix("broker:") for i in ids if i.startswith("broker:")}
+        wanted_client = {i for i in ids if not i.startswith("broker:") and ": failed" not in i}
+        adopted: list[str] = []
+        open_now: list[Order] = []
+        for _ in range(10):
+            open_now = self.broker.open_orders()
+            for order in open_now:
+                if order.client_order_id not in self.orders:
+                    self.sync_order(order)
+                if order.client_order_id not in adopted:
+                    adopted.append(order.client_order_id)
+            seen_broker = {o.broker_order_id for o in open_now}
+            if wanted_client <= set(adopted) and wanted_broker <= seen_broker:
+                break
+            time_module.sleep(0.2)
+        seen_broker = {o.broker_order_id for o in open_now}
+        missing = [i for i in ids
+                   if i not in adopted and i.removeprefix("broker:") not in seen_broker]
+        if missing:
+            logger.warning("Liquidation orders never appeared at the broker: %s", ", ".join(missing))
+        labelled = [i if i.startswith("broker:") or ": failed" in i else f"broker:{i}" for i in missing]
+        return adopted + labelled
 
     def _liquidation_incomplete(self) -> bool:
         """After a drawdown kill with flatten: positions left and nothing working to close them."""
@@ -600,7 +675,7 @@ class Engine:
             self._emit("broker_error", detail=f"kill switch liquidation failed: {e}")
 
     def resume(self) -> None:
-        self.risk.resume(self.equity())
+        self.risk.resume(self.equity(), now=self.clock.now())
         self._emit("resume")
         self.emit_risk_state()
 
@@ -626,6 +701,7 @@ class Engine:
             last_bar_end={s: h[-1].end for s, h in self._history.items() if h},
             risk=RiskView(
                 drawdown=self.risk.drawdown,
+                cumulative_drawdown=self.risk.cumulative_drawdown,
                 high_water_mark=self.risk.state.high_water_mark,
                 cooling_down=self.risk.cooling_down,
                 orders_today=self.risk.state.orders_today,
@@ -634,5 +710,7 @@ class Engine:
                 volatility_scale=sizing.volatility_scale if sizing else Decimal("1"),
                 drawdown_scale=sizing.drawdown_scale if sizing else Decimal("1"),
                 halt_kind=self.risk.state.halt_kind,
+                kill_count=self.risk.state.kill_count,
+                lockout_until=self.risk.state.lockout_until,
             ),
         )

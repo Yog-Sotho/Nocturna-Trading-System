@@ -149,6 +149,12 @@ def run_backtest(allocations: Sequence[Allocation], bars: Mapping[str, Sequence[
 
 def _operator_would_resume(engine: Engine, after: timedelta) -> bool:
     state = engine.risk.state
-    return (state.halted and state.halt_kind == "drawdown" and state.halted_at is not None
+    if not (state.halted and state.halt_kind in ("drawdown", "cumulative_drawdown")
+            and state.halted_at is not None
             and engine.clock.now() - state.halted_at >= after
-            and not engine.open_orders() and not engine.ledger.positions)
+            and not engine.open_orders() and not engine.ledger.positions):
+        return False
+    # A cumulative-drawdown kill also halts with a lockout: the operator can
+    # only resume after it expires.
+    lockout = state.lockout_until
+    return lockout is None or engine.clock.now() >= lockout

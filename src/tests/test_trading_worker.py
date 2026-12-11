@@ -176,6 +176,18 @@ class TestChannel:
         old.send("submit_order", _order().to_dict())
         assert EngineChannel(app).take_pending() == []
 
+    def test_claim_status_is_atomic_and_respects_a_stopped_worker(self, app):
+        channel = EngineChannel(app)
+        assert channel.claim_status("me", timedelta(seconds=30)) is True
+        channel.publish("me", {"status": {"state": "running"}})  # the live worker's heartbeat
+        assert channel.claim_status("other", timedelta(seconds=30)) is False  # live worker holds it
+        assert channel.claim_status("me", timedelta(seconds=30)) is True  # same worker after a restart
+        channel.publish("other", {"status": {"state": "stopped"}})
+        assert channel.claim_status("me", timedelta(seconds=30)) is True  # a stopped worker does not block
+        stale = EngineChannel(app, clock=SimulatedClock(datetime.now(UTC) - timedelta(minutes=5)))
+        stale.publish("other", {"status": {"state": "running"}})
+        assert channel.claim_status("me", timedelta(seconds=30)) is True  # stale heartbeat does not block
+
 
 class TestWorker:
     def _worker(self, app, settings, instance="me"):

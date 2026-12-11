@@ -313,12 +313,55 @@ class TestLossLimits:
         assert gate.halted and gate.state.halt_kind == "drawdown" and gate.state.halted_at == days[5]
         assert gate.on_equity(D("98000"), days[6]) is None  # already halted
 
-    def test_resume_after_a_drawdown_kill_restarts_the_high_water_mark(self):
+    def test_resume_after_a_drawdown_kill_keeps_the_high_water_mark(self):
         gate = RiskGate()
         gate.on_equity(D("100000"), NOW)
         assert gate.on_equity(D("90000"), NOW + timedelta(days=1)) == "kill"
         gate.resume(D("90000"))
-        assert not gate.halted and gate.state.high_water_mark == D("90000") and gate.drawdown == 0
+        # The high-water mark is never reset on resume (Phase 1): the 10%
+        # drawdown stays visible, and the cumulative cap is what stops the
+        # next slide.
+        assert not gate.halted and gate.state.high_water_mark == D("100000")
+        assert gate.drawdown == D("0.10") and gate.cumulative_drawdown == D("0.10")
+
+    def test_cumulative_cap_trips_after_a_resume(self):
+        gate = RiskGate()
+        gate.on_equity(D("100000"), NOW)
+        assert gate.on_equity(D("90000"), NOW + timedelta(days=1)) == "kill"
+        gate.resume(D("90000"), NOW + timedelta(days=1))
+        # A further fall to 81k is 19% from the original high: the cumulative
+        # 15% cap trips, and it must not be another per-episode kill.
+        assert gate.on_equity(D("81000"), NOW + timedelta(days=2)) == "kill"
+        assert gate.state.halt_kind == "cumulative_drawdown"
+        assert gate.state.high_water_mark == D("100000")
+        assert gate.cumulative_drawdown == D("0.19")
+
+    def test_second_kill_in_90_days_locks_out_for_seven_days(self):
+        gate = RiskGate()
+        gate.on_equity(D("100000"), NOW)
+        assert gate.on_equity(D("90000"), NOW + timedelta(days=1)) == "kill"
+        gate.resume(D("90000"), NOW + timedelta(days=1))
+        assert gate.on_equity(D("85000"), NOW + timedelta(days=2)) == "kill"  # 15% cumulative
+        assert gate.state.halt_kind == "cumulative_drawdown"
+        assert gate.state.kill_count == 2
+        assert gate.lockout_until == NOW + timedelta(days=2) + timedelta(days=7)
+        with pytest.raises(RuntimeError, match="locked out"):
+            gate.resume(D("85000"), NOW + timedelta(days=3))
+        gate.resume(D("85000"), NOW + timedelta(days=9, minutes=1))
+        assert not gate.halted
+
+    def test_cumulative_state_survives_a_round_trip(self):
+        gate = RiskGate()
+        gate.on_equity(D("100000"), NOW)
+        gate.on_equity(D("90000"), NOW + timedelta(days=1))
+        gate.resume(D("90000"), NOW + timedelta(days=1))
+        gate.on_equity(D("85000"), NOW + timedelta(days=2))
+        restored = RiskGate()
+        restored.restore(gate.state_dict())
+        assert restored.state == gate.state
+        assert restored.state.original_hwm == D("100000")
+        assert restored.state.kill_count == 2
+        assert restored.lockout_until == gate.lockout_until
 
     def test_resume_without_a_halt_changes_nothing(self):
         gate = RiskGate()
@@ -648,7 +691,7 @@ class TestEngineRiskControls:
         assert engine.ledger.positions == {} and engine.ledger.cash == D("90000")
         assert _feed_day(clock, engine, 6, spy=80.0) == []  # stays halted
         engine.resume()
-        assert engine.risk.state.high_water_mark == D("90000")
+        assert engine.risk.state.high_water_mark == D("100000")  # never reset on resume
         assert _orders(_feed_day(clock, engine, 9, spy=80.0)) == [("SPY", Side.BUY, D("562"))]
 
     def test_a_failed_kill_switch_liquidation_is_retried(self):

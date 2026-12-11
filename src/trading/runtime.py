@@ -26,6 +26,7 @@ import logging
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from flask import Flask
@@ -59,6 +60,10 @@ class EngineUnavailableError(RuntimeError):
 
 
 def risk_limits(settings: Settings) -> RiskLimits:
+    # The cumulative cap must stay at least the per-episode kill limit, or
+    # the cumulative cap would trip before the kill it is meant to bound.
+    # A profile with a looser kill keeps a looser cumulative cap instead of
+    # crashing on RiskLimits' coherence check.
     return RiskLimits(
         max_position_weight=settings.risk_max_position_weight,
         max_order_weight=settings.risk_max_position_weight,
@@ -66,6 +71,7 @@ def risk_limits(settings: Settings) -> RiskLimits:
         max_order_notional=settings.risk_max_order_notional,
         max_orders_per_day=settings.risk_max_orders_per_day,
         max_drawdown=settings.risk_max_drawdown,
+        max_cumulative_drawdown=max(Decimal("0.15"), settings.risk_max_drawdown),
         flatten_on_kill=settings.risk_flatten_on_kill,
         daily_loss_limit=settings.risk_daily_loss_limit,
     )
@@ -141,7 +147,7 @@ def build_service(app: Flask, settings: Settings, profile: Profile) -> EngineSer
     clock = SystemClock()
     broker = AlpacaBroker(api_key=key, secret_key=secret, instruments=instruments, clock=clock,
                           trading_client=client)
-    recorder = EngineRecorder(app)
+    recorder = EngineRecorder(app, alerts=app.extensions.get("alerts"))
     listeners: list[EngineListener] = [recorder]
     if "alerts" in app.extensions:
         listeners.append(EngineAlerts(app.extensions["alerts"]))

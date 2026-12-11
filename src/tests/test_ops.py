@@ -145,6 +145,38 @@ class TestDispatcher:
         dispatcher.notify(Alert("b"))
         assert dispatcher.flush(5) and len(rejected.calls) == 1  # a bad request never succeeds
 
+    def test_a_slow_sink_does_not_delay_the_others(self):
+        slow_started, slow_finished, fast_received = threading.Event(), [], []
+
+        class Slow:
+            name = "slow"
+
+            def send(self, alert):
+                slow_started.set()
+                time.sleep(1.0)
+                slow_finished.append(time.monotonic())
+
+        class Fast:
+            name = "fast"
+
+            def send(self, alert):
+                fast_received.append(time.monotonic())
+
+        dispatcher = _dispatcher(Slow(), Fast())
+        dispatcher.notify(Alert("a"))
+        assert slow_started.wait(5) and dispatcher.flush(5)
+        assert fast_received and slow_finished
+        # The fast sink received the alert before the slow one finished sending
+        assert fast_received[0] < slow_finished[0]
+
+    def test_a_failed_send_does_not_silence_the_next_attempt(self):
+        posts = Posts(*[urllib.error.URLError("down")] * 6)
+        dispatcher = _dispatcher(TelegramSink("t", "1", post=posts))
+        dispatcher.notify(Alert("a", key="once"))
+        assert dispatcher.flush(5) and len(posts.calls) == 3  # retried, never delivered
+        dispatcher.notify(Alert("a", key="once"))  # dedup was not recorded: it is tried again
+        assert dispatcher.flush(5) and len(posts.calls) == 6
+
     def test_failures_never_log_the_secret_url(self, caplog):
         posts = Posts(*([urllib.error.URLError("https://api.telegram.org/botSECRET-TOKEN")] * 3))
         dispatcher = _dispatcher(TelegramSink("SECRET-TOKEN", "1", post=posts))
@@ -314,6 +346,18 @@ class TestEngineMonitor:
         assert heartbeat.flush(5)
         assert [(url, body) for url, body, _ in posts.calls] == [
             ("https://hc-ping.com/u", b"state running, equity 100000"), ("https://hc-ping.com/u/fail", b"state failed")]
+
+    def test_stream_disconnect_alerts_once_and_reconnect_is_announced(self):
+        monitor, sink, *_ = self._monitor()
+        down = {"connected": False, "last_update_at": None, "reconnect_count": 2, "failed_reconnects": 2}
+        monitor(_views("running", stream={"connected": True, "reconnect_count": 0, "failed_reconnects": 0}))
+        monitor(_views("running", stream=down))
+        monitor(_views("running", stream=down))
+        monitor(_views("running", stream={"connected": True, "reconnect_count": 3, "failed_reconnects": 0}))
+        dispatcher = monitor._alerts
+        assert _sent(dispatcher, sink) == ["Trade-update stream disconnected",
+                                           "Trade-update stream reconnected"]
+        assert sink.alerts[0].urgent
 
 
 class TestReachabilityMonitor:

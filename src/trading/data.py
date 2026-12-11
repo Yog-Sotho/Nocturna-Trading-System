@@ -156,8 +156,18 @@ class AlpacaBarSource:
                 barset = self._crypto.get_crypto_bars(CryptoBarsRequest(**common))
             for symbol in symbols:
                 raw = barset.data.get(symbol, [])
-                converted = [to_bar(symbol, b.timestamp, timeframe, asset_class, float(b.open), float(b.high),
-                                    float(b.low), float(b.close), float(b.volume)) for b in raw]
+                try:
+                    converted = [to_bar(symbol, b.timestamp, timeframe, asset_class, float(b.open),
+                                        float(b.high), float(b.low), float(b.close), float(b.volume))
+                                 for b in raw]
+                except DataQualityError as e:
+                    # One bad bar quarantines that symbol for this poll; the
+                    # other symbols still trade. The same window is requested
+                    # again next poll, so a permanently bad bar stays
+                    # quarantined instead of failing every poll.
+                    logger.warning("Quarantining %s for this poll: %s", symbol, e)
+                    result[symbol] = []
+                    continue
                 # Alpaca's end is inclusive and may include the bar still forming
                 result[symbol] = _select(converted, start, end, now, delay)
         return result
